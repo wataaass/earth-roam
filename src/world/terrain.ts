@@ -3,6 +3,7 @@ import {
   SRGBColorSpace, Sphere, Texture, Vector2, Vector3,
 } from 'three'
 import { A, enu, horizonDistance, lonLatToTile, tileSize, tileToLonLat, toECEF } from './geo'
+import type { RoadMap } from '../render/roadmap'
 import type { Frame } from './frame'
 import { HeightStore, maxHeightZoom, sampleTile, type HeightTile } from './heights'
 import { BASE_IMAGERY, allowsBelowSea, imageryCandidates, type ImagerySource } from './sources'
@@ -131,6 +132,7 @@ export class Terrain {
   readonly heights = new HeightStore()
   /** 画面上で1タイルが何ピクセルを超えたら細かくするか */
   detail = 420
+  roadMap: RoadMap | null = null
   private imagery = new ImageryCache()
   private roots: Tile[] = []
   private wanted: { t: Tile; p: number }[] = []
@@ -268,6 +270,7 @@ export class Terrain {
         uMaskScale: { value: 0 },
         uGrid: { value: new Vector2((t.x * gs) % 1024, (t.y * gs) % 1024) },
         uGridScale: { value: gs },
+        uNear: { value: new Vector3() },
       }
       t.mesh = new Mesh(this.geometry(t, ht), terrainMaterial(t.uniforms))
       t.mesh.receiveShadow = true
@@ -368,6 +371,10 @@ export class Terrain {
     const m = this.masks.mask(Math.floor(t.x / k), Math.floor(t.y / k))
     t.uniforms.uMask.value = m
     t.uniforms.uMaskScale.value = m ? 1 / k : 0
+    const r = this.roadMap
+    if (r?.active) {
+      t.uniforms.uNear.value.set((t.x / k - r.x0) / r.extent, (t.y / k - r.y0) / r.extent, 1 / k / r.extent)
+    } else t.uniforms.uNear.value.z = 0
   }
 
   /** しばらく使っていないタイルを捨てる */

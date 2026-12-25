@@ -15,6 +15,7 @@ export interface UiHandlers {
   mode(): void
   time(hour: number): void
   quality(q: Quality): void
+  mute(m: boolean): void
 }
 
 const meters = (m: number) =>
@@ -52,6 +53,7 @@ export class Ui {
     $<HTMLInputElement>('time').oninput = (e) => on.time(Number((e.target as HTMLInputElement).value))
     $<HTMLInputElement>('sens').oninput = (e) => (this.sensitivity = Number((e.target as HTMLInputElement).value))
 
+    $<HTMLInputElement>('sound').onchange = (e) => on.mute(!(e.target as HTMLInputElement).checked)
     const sel = $<HTMLSelectElement>('quality')
     for (const [k, v] of Object.entries(PRESETS)) sel.add(new Option(v.label, k, false, k === quality))
     sel.onchange = () => on.quality(sel.value as Quality)
@@ -64,6 +66,13 @@ export class Ui {
       return li
     }))
     this.renderPlaces()
+  }
+
+  toggleMute() {
+    const s = $<HTMLInputElement>('sound')
+    s.checked = !s.checked
+    this.on.mute(!s.checked)
+    this.toast(s.checked ? '音を出します' : '音を消しました')
   }
 
   sheet(id: string | null) {

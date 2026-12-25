@@ -1,6 +1,6 @@
 import {
   Color, HalfFloatType, HemisphereLight, Matrix4, Mesh, PCFShadowMap, PMREMGenerator, PerspectiveCamera, PlaneGeometry, Points,
-  Scene, Vector3,
+  Scene, ShaderChunk, Vector3,
   WebGLRenderer, type WebGLRenderTarget,
 } from 'three'
 import {
@@ -12,6 +12,14 @@ import {
 } from '@takram/three-atmosphere'
 import type { Frame } from '../world/frame'
 import { shared } from './materials'
+
+// 人の目やカメラは青空の青みを補正して見るので、日陰の青さを弱める
+ShaderChunk.lights_fragment_end += '\nreflectedLight.indirectDiffuse *= vec3(1.3, 1.02, 0.7);\n'
+// 影の計算範囲の端で、影が直線で切れて見えないようにぼかす（最初に出てくるのが PCF 用の関数）
+ShaderChunk.shadowmap_pars_fragment = ShaderChunk.shadowmap_pars_fragment.replace(
+  'return mix( 1.0, shadow, shadowIntensity );',
+  `vec2 toEdge = abs( shadowCoord.xy - 0.5 );
+  return mix( 1.0, shadow, shadowIntensity * ( 1.0 - smoothstep( 0.4, 0.5, max( toEdge.x, toEdge.y ) ) ) );`)
 
 /** 太陽・空・大気のかすみ・露出をまとめて扱う */
 export class Sky {
@@ -41,7 +49,7 @@ export class Sky {
     })
     this.renderer.shadowMap.enabled = true
     this.renderer.shadowMap.type = PCFShadowMap
-    scene.environmentIntensity = 1.5
+    scene.environmentIntensity = 1.8
     this.pmrem = new PMREMGenerator(this.renderer)
 
     this.sun.castShadow = true
@@ -110,7 +118,7 @@ export class Sky {
     shared.uNight.value = night
 
     // 影は見えている範囲に合わせて広げ、ちらつかないよう画素単位で動かす
-    const half = Math.min(5000, Math.max(180, agl * 1.6 + 140))
+    const half = Math.min(5000, Math.max(180, agl * 2 + 160))
     const cam = this.sun.shadow.camera
     if (Math.abs(cam.right - half) / half > 0.15) {
       cam.left = cam.bottom = -half

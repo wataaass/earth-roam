@@ -54,8 +54,8 @@ export function pointInRings(rings: Ring[], x: number, y: number): boolean {
 
 /** 壁の色の候補（線形RGB）。白・灰・ベージュ・茶・煉瓦 */
 const WALLS = [
-  [0.42, 0.41, 0.39], [0.27, 0.27, 0.27], [0.48, 0.47, 0.45], [0.36, 0.3, 0.23],
-  [0.2, 0.2, 0.21], [0.29, 0.19, 0.13], [0.23, 0.11, 0.07], [0.39, 0.35, 0.28],
+  [0.33, 0.32, 0.3], [0.21, 0.21, 0.215], [0.4, 0.39, 0.37], [0.29, 0.24, 0.18],
+  [0.15, 0.15, 0.16], [0.23, 0.15, 0.1], [0.19, 0.09, 0.055], [0.31, 0.275, 0.22],
 ]
 
 export interface BuildContext {
@@ -81,7 +81,7 @@ export function addBuilding(m: MeshOut, b: Building, ground: number, c: BuildCon
   cy /= b.rings[0].length
   const rc = c.roofColor(cx, cy)
   const w = WALLS[Math.floor(b.seed * 977) % WALLS.length]
-  const mix = 0.25
+  const mix = 0.2
   const col = w.map((v, i) => v * (1 - mix) + rc[i] * mix)
   const info = [b.seed, 0, Math.min(1, b.height / 510), 0]
 

@@ -5,12 +5,16 @@ import { PLACES, viewpoint, type Place } from './game/places'
 import { EYE, Player } from './game/player'
 import { PRESETS, defaultQuality, type Quality } from './game/quality'
 import { decodePose, encodePose } from './game/share'
+import { Pacer } from './game/pacer'
+import { Sound } from './game/sound'
+import { RoadMap } from './render/roadmap'
 import { shared } from './render/materials'
 import { Sky } from './render/sky'
 import { Ui } from './ui/ui'
 import { City } from './world/city'
 import { Frame } from './world/frame'
 import { DEG, distance, enu } from './world/geo'
+import { Landmarks, landmarkHeight } from './world/landmarks'
 import { Terrain } from './world/terrain'
 
 const params = new URLSearchParams(location.search)
@@ -21,6 +25,9 @@ const frame = new Frame()
 const city = new City(frame)
 const terrain = new Terrain(frame, city)
 const player = new Player()
+const landmarks = new Landmarks(frame, (lon, lat) => terrain.heights.sample(lon, lat))
+const sound = new Sound()
+const pacer = new Pacer()
 let hour = 15
 let flight: Flight | null = null
 let landAfter = false
@@ -33,11 +40,17 @@ try {
   document.getElementById('start')!.textContent = 'このブラウザでは WebGL2 が使えないため、遊べません'
   throw e
 }
-scene.add(terrain.group, city.group)
+scene.add(terrain.group, city.group, landmarks.group)
+canvas.addEventListener('webglcontextlost', (e) => {
+  e.preventDefault()
+  ui.toast('画面の描画が止まりました。再読み込みしてください')
+})
 
 const input = new Input(canvas, document.getElementById('knob')!)
+input.bindHold(document.getElementById('t-up')!, 1)
+input.bindHold(document.getElementById('t-down')!, -1)
 const world = {
-  ground: (lon: number, lat: number) => terrain.heights.sample(lon, lat) ?? 0,
+  ground: (lon: number, lat: number) => Math.max(terrain.heights.sample(lon, lat) ?? 0, landmarkHeight(lon, lat)),
   solids: (lon: number, lat: number) => city.solidsAt(lon, lat),
 }
 
@@ -58,7 +71,7 @@ async function goPlace(p: Place) {
     terrain.prefetchHeight(v.lon, v.lat), terrain.prefetchHeight(p.lon, p.lat),
   ])
   // 目標のほうが高いとき（山など）は、見上げすぎない高さまで上げる
-  const h = Math.max(gv + 120, gt + p.agl * 0.35, Math.min(gv, gt) + p.agl)
+  const h = Math.max(gv + Math.min(120, p.agl), gt + p.agl * 0.35, Math.min(gv, gt) + p.agl)
   const pitch = Math.atan2(gt + 40 - h, p.dist) / DEG
   hour = p.hour
   await fly(v.lon, v.lat, h - gv, v.heading, Math.max(-50, Math.min(12, pitch)))
@@ -96,7 +109,8 @@ const ui = new Ui({
   },
   mode: toggleMode,
   time: (h) => (hour = h),
-  quality: (q) => { quality = q; applyQuality() },
+  quality: (q) => { quality = q; pacer.scale = 1; applyQuality() },
+  mute: (m) => sound.setMuted(m),
 }, quality)
 
 function toggleMode() {
@@ -113,7 +127,11 @@ function applyQuality() {
   const p = PRESETS[quality]
   terrain.detail = p.detail
   city.radius = p.radius
-  city.maxTrees = p.trees
+  city.treeDensity = p.trees
+  city.treeFar = p.treeFar
+  terrain.roadMap?.texture.dispose()
+  terrain.roadMap = new RoadMap(p.road[0], p.road[1], city)
+  shared.uRoads.value = terrain.roadMap.texture
   sky.setShadowSize(p.shadow)
   resize()
 }
@@ -123,13 +141,14 @@ function resize() {
   const h = innerHeight
   camera.aspect = w / h
   camera.updateProjectionMatrix()
-  sky.renderer.setPixelRatio(Math.min(devicePixelRatio, PRESETS[quality].dpr))
+  sky.renderer.setPixelRatio(Math.min(devicePixelRatio, PRESETS[quality].dpr) * pacer.scale)
   sky.composer.setSize(w, h)
 }
 window.addEventListener('resize', resize)
 
 input.onKey = (c) => {
   if (c === 'KeyF') toggleMode()
+  if (c === 'KeyM') ui.toggleMute()
   if (c === 'KeyH') document.body.classList.toggle('bare')
 }
 
@@ -177,6 +196,8 @@ let started = false
 
 function tick(now: number) {
   const dt = Math.min(0.1, (now - last) / 1000)
+  // 重い環境では解像度を自動で下げて、動きの滑らかさを優先する
+  if (started && !document.hidden && !params.has('auto') && pacer.push(now - last)) resize()
   last = now
   shared.uTime.value = (now / 1000) % 10000
 
@@ -209,6 +230,10 @@ function tick(now: number) {
   terrain.update(camera, innerHeight, player.lon, player.lat, player.h)
 // 移動中は、行き先の街を先に作り始める
   const at = flight ? flight.to : player
+  city.setCamera(camera.position)
+  landmarks.update(player.lon, player.lat)
+  terrain.roadMap?.update(player.lon, player.lat, player.agl, now)
+  sound.update(dt, player.speed, player.h, player.mode === 'walk' && player.grounded)
   city.update(at.lon, at.lat, at.h - world.ground(at.lon, at.lat))
   sky.update(localDate(), ground, up, player.agl)
   sky.composer.render(dt)
@@ -245,7 +270,7 @@ async function init() {
   if (params.has('auto')) {
     document.getElementById('intro')!.classList.add('gone')
     started = true
-  } else ui.ready(() => (started = true))
+  } else ui.ready(() => { started = true; sound.start() })
 }
 
 init().catch((e) => {

@@ -35,35 +35,37 @@ export function leafTexture(): CanvasTexture {
 }
 
 /** 高さ 1 の木。葉の板の法線を外向きにして、丸い塊として陰影がつくようにする */
-export function treeGeometry(conifer: boolean): BufferGeometry {
+export function treeGeometry(conifer: boolean, simple = false): BufferGeometry {
+  const sides = simple ? 3 : 6
   const pos: number[] = [], nor: number[] = [], uv: number[] = [], col: number[] = [], idx: number[] = []
   const trunkH = conifer ? 0.9 : 0.5
-  for (let i = 0; i <= 6; i++) {
-    const a = (i / 6) * Math.PI * 2
+  for (let i = 0; i <= sides; i++) {
+    const a = (i / sides) * Math.PI * 2
     for (const [y, r] of [[0, 0.03], [trunkH, conifer ? 0.004 : 0.014]]) {
       pos.push(Math.cos(a) * r, y, Math.sin(a) * r)
       nor.push(Math.cos(a), 0, Math.sin(a))
-      uv.push(0.55 + (i / 6) * 0.4, y)
+      uv.push(0.55 + (i / sides) * 0.4, y)
       col.push(1, 1, 1)
     }
-    if (i < 6) { const o = i * 2; idx.push(o, o + 1, o + 2, o + 2, o + 1, o + 3) }
+    if (i < sides) { const o = i * 2; idx.push(o, o + 1, o + 2, o + 2, o + 1, o + 3) }
   }
   const c = new Color()
-  const cards = conifer ? 34 : 38
+  const cards = simple ? 9 : conifer ? 34 : 38
+  const grow = simple ? 1.9 : 1
   for (let i = 0; i < cards; i++) {
     let x: number, y: number, z: number, s: number
     if (conifer) {
       const t = i / cards
       const a = i * 2.4
       const r = (1 - t) * 0.15
-      x = Math.cos(a) * r; z = Math.sin(a) * r; y = 0.17 + t * 0.75; s = 0.17 * (1 - t) + 0.05
+      x = Math.cos(a) * r; z = Math.sin(a) * r; y = 0.17 + t * 0.75; s = (0.17 * (1 - t) + 0.05) * (simple ? 1.35 : 1)
     } else {
       const v = 1 - (2 * (i + 0.5)) / cards
       const a = i * 2.39996
       const q = Math.sqrt(1 - v * v)
       const r = 0.62 + rnd() * 0.4
       x = Math.cos(a) * q * 0.27 * r; z = Math.sin(a) * q * 0.27 * r; y = 0.64 + v * 0.28 * r
-      s = 0.14 + rnd() * 0.05
+      s = (0.14 + rnd() * 0.05) * grow
     }
     const cy = conifer ? y - 0.1 : 0.58
     const nl = Math.hypot(x, y - cy, z) || 1

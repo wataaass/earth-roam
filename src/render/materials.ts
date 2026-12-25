@@ -1,10 +1,12 @@
-import { Color, DoubleSide, MeshStandardMaterial, Texture, Vector2, type IUniform } from 'three'
+import { Color, DoubleSide, MeshStandardMaterial, Texture, Vector2, Vector3, type IUniform } from 'three'
 import { makeNoiseTexture } from './noise'
 
 /** 全マテリアルで共有する値 */
 export const shared = {
   uNoise: { value: makeNoiseTexture() } as IUniform<Texture>,
   uTime: { value: 0 },
+  uRoads: { value: null } as IUniform<Texture | null>, // 足元の路面の絵
+  uTreeFar: { value: 1200 },
   uNight: { value: 0 }, // 0=昼 1=夜（窓明かり）
 }
 
@@ -18,6 +20,7 @@ export interface TerrainUniforms {
   uMaskScale: IUniform<number>
   uGrid: IUniform<Vector2> // 全タイル共通の細かい模様の座標
   uGridScale: IUniform<number>
+  uNear: IUniform<Vector3> // 路面の絵の中での位置（z=0 なら使わない）
 }
 
 const HEAD_V = /* glsl */ `
@@ -35,7 +38,8 @@ export function terrainMaterial(u: TerrainUniforms): MeshStandardMaterial {
       .replace('#include <project_vertex>', '#include <project_vertex>\nvViewDist = length(mvPosition.xyz);')
     s.fragmentShader = s.fragmentShader
       .replace('void main() {', /* glsl */ `
-uniform sampler2D uMap, uMask, uNoise;
+uniform sampler2D uMap, uMask, uNoise, uRoads;
+uniform vec3 uNear;
 uniform vec2 uTex, uMaskOff, uGrid;
 uniform float uTexScale, uSat, uMaskScale, uGridScale, uTime, uNight;
 varying vec2 vTuv; varying float vSea; varying float vViewDist;
@@ -77,6 +81,15 @@ void main() {`)
   gRoad = road;
   vec3 deep = vec3(0.012, 0.045, 0.06);
   c = mix(c, mix(deep, min(c, vec3(0.1, 0.16, 0.18)), 0.25), gWater); // 沖合は写真が真っ白なことがある
+  if (uNear.z > 0.0 && vViewDist < 320.0) {
+    vec2 q = uNear.xy + vTuv * uNear.z;
+    vec2 e = smoothstep(vec2(0.0), vec2(0.06), q) * smoothstep(vec2(0.0), vec2(0.06), 1.0 - q);
+    vec4 rd = texture2D(uRoads, q);
+    float a = rd.a * e.x * e.y * (1.0 - smoothstep(200.0, 320.0, vViewDist));
+    float grain = 0.72 + 0.34 * texture2D(uNoise, gGrid * 3.1).a + 0.24 * texture2D(uNoise, gGrid * 0.19).g;
+    c = mix(c, rd.rgb * grain, a);
+    gWater *= 1.0 - a; // 川に架かる橋
+  }
   diffuseColor.rgb = c;`)
       .replace('#include <roughnessmap_fragment>', /* glsl */ `
   float roughnessFactor = mix(0.95, mix(0.09, 0.28, smoothstep(500.0, 40000.0, vViewDist)), gWater);`)
@@ -125,7 +138,7 @@ void main() { gWin = 0.0; gLit = 0.0; gGlass = 0.0;`)
   if (kind < 0.5) {
     vec3 rc = texture2D(uRoof, vF).rgb;
     float rn = texture2D(uNoise, vF * 260.0).b;
-    diffuseColor.rgb = rc * 0.72 * mix(1.0, 0.75 + 0.5 * rn, 1.0 - smoothstep(60.0, 500.0, vViewDist));
+    diffuseColor.rgb = rc * 0.58 * mix(1.0, 0.75 + 0.5 * rn, 1.0 - smoothstep(60.0, 500.0, vViewDist));
   } else {
     float bh = vInfo.z * 510.0;
     float floorH = kind < 1.5 ? 2.8 : kind < 2.5 ? 3.0 : 3.7;
@@ -146,7 +159,7 @@ void main() { gWin = 0.0; gLit = 0.0; gGlass = 0.0;`)
     gWin = mix(win, cover * (kind < 1.5 ? 0.65 : 1.0), far);
     vec4 dn = texture2D(uNoise, vec2(vF.x * 0.06, vF.y * 0.015) + seed);
     vec4 fnz = texture2D(uNoise, vF * 0.9);
-    vec3 wall = diffuseColor.rgb * (0.78 + 0.35 * dn.g) * (0.92 + 0.16 * fnz.a);
+    vec3 wall = diffuseColor.rgb * 0.82 * (0.78 + 0.35 * dn.g) * (0.92 + 0.16 * fnz.a);
     // 階の境目、窓枠の影、地面近くの汚れ
     float slab = 1.0 - smoothstep(0.0, fw.y * 1.5 + 0.04, f.y);
     wall *= 1.0 - 0.22 * slab * (1.0 - far);
@@ -161,6 +174,21 @@ void main() { gWin = 0.0; gLit = 0.0; gGlass = 0.0;`)
     if (kind > 1.5 && kind < 2.5 && seed > 0.35) {
       float rail = 1.0 - smoothstep(0.34, 0.34 + fw.y, f.y);
       wall = mix(wall, wall * 1.12, rail); gWin *= mix(1.0 - rail, 0.6, far);
+    }
+    // 街なかのビルの1階は店にする
+    if (kind > 1.5 && vF.y > 0.0 && vF.y < 3.9 && bh > 8.0 && fract(seed * 23.7) > 0.3) {
+      float sw = 5.0 + 4.0 * fract(seed * 5.1);
+      float sx = vF.x / sw, sid = floor(sx), sf = fract(sx);
+      float sh = hash(vec3(sid, seed * 317.0, 4.0));
+      vec3 hue = 0.5 + 0.5 * cos(6.2832 * (sh * 3.7 + vec3(0.0, 0.33, 0.67)));
+      float w = fwidth(sx) + 0.004;
+      float sign_ = box(vF.y, 2.95, 3.65, 0.03) * box(sf, 0.05, 0.95, w);
+      float shop = box(vF.y, 0.25, 2.8, 0.03) * box(sf, 0.06, 0.94, w) * (1.0 - box(fract(sf * 3.0), 0.0, 0.03, w * 3.0));
+      vec3 board = mix(vec3(0.5), hue * hue, 0.55) * 0.42;
+      wall = mix(wall * 0.8, board, sign_ * step(0.25, sh));
+      glass = mix(vec3(0.06, 0.055, 0.05), vec3(0.2, 0.17, 0.13), smoothstep(0.3, 2.6, vF.y) * fnz.g);
+      gWin = shop;
+      room = 0.99 * sh;
     }
     diffuseColor.rgb = mix(wall, glass, gWin);
     gGlass = gWin * (kind > 3.5 ? 1.0 : 0.75);
@@ -189,10 +217,10 @@ export function treeMaterial(map: Texture): MeshStandardMaterial {
   m.onBeforeCompile = (s) => {
     Object.assign(s.uniforms, shared)
     s.vertexShader = s.vertexShader
-      .replace('void main() {', 'uniform float uTime;\nvoid main() {')
+      .replace('void main() {', 'uniform float uTime, uTreeFar;\nvoid main() {')
       .replace('#include <begin_vertex>', /* glsl */ `#include <begin_vertex>
   vec3 ip = (modelViewMatrix * vec4(instanceMatrix[3].xyz, 1.0)).xyz;
-  transformed *= 1.0 - smoothstep(1300.0, 1700.0, length(ip));
+  transformed *= 1.0 - smoothstep(uTreeFar * 0.8, uTreeFar, length(ip));
   transformed.xz += 0.03 * position.y * vec2(sin(uTime * 1.3 + instanceMatrix[3].x), cos(uTime * 1.1 + instanceMatrix[3].y)) * smoothstep(0.2, 1.0, position.y);`)
     // 板の裏表で明るさが変わらないように、法線の反転をやめる
     s.fragmentShader = s.fragmentShader.replace(

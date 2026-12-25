@@ -1,9 +1,8 @@
 // 標高タイルの取得と補間。メインスレッドとワーカーの両方で使う。
-import { lonLatToTile } from './geo'
+import { lonLatToTile, tileSize, tileToLonLat } from './geo'
 import {
   GSI_BOUNDS, GSI_DEM_MAX, GSI_DEM_MIN, TERRARIUM_MAX, allowsBelowSea, gsiDemUrl, inBounds, terrariumUrl,
 } from './sources'
-import { tileToLonLat } from './geo'
 
 export interface HeightTile {
   z: number; x: number; y: number
@@ -51,6 +50,22 @@ async function readPixels(url: string, signal?: AbortSignal): Promise<Uint8Clamp
   cx.drawImage(bmp, 0, 0)
   bmp.close()
   return cx.getImageData(0, 0, SIZE, SIZE).data
+}
+
+/** 標高データに写り込んだピラミッド本体。模型を置くので、まわりの地面の高さまで削る [経度, 緯度, 半径m, 標高] */
+const BUMPS = [[31.1342, 29.9792, 210, 62], [31.1308, 29.9761, 200, 70], [31.1283, 29.9725, 120, 68]]
+
+export function flattenBumps(t: HeightTile) {
+  for (const [lon, lat, r, h] of BUMPS) {
+    const [cx, cy] = lonLatToTile(lon, lat, t.z)
+    const rad = (r / tileSize(lat, t.z)) * SIZE
+    const px = (cx - t.x) * SIZE, py = (cy - t.y) * SIZE
+    for (let y = Math.max(0, Math.floor(py - rad)); y <= Math.min(SIZE - 1, py + rad); y++) {
+      for (let x = Math.max(0, Math.floor(px - rad)); x <= Math.min(SIZE - 1, px + rad); x++) {
+        if (Math.hypot(x - px, y - py) <= rad) t.data[y * SIZE + x] = Math.min(t.data[y * SIZE + x], h)
+      }
+    }
+  }
 }
 
 export class HeightStore {
@@ -106,7 +121,10 @@ export class HeightStore {
         return { z, x, y, data }
       }
     }
-    return (await world()) ? { z, x, y, data } : null
+    if (!(await world())) return null
+    const t = { z, x, y, data }
+    flattenBumps(t)
+    return t
   }
 
   /** 読み込み済みの中で一番細かい標高を返す。何もなければ null */

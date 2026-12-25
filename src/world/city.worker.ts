@@ -3,10 +3,12 @@ import { VectorTile, classifyRings } from '@mapbox/vector-tile'
 import { PbfReader } from 'pbf'
 import { addBuilding, cleanRing, emptyMesh, pointInRings, type Building, type Pt, type Ring } from './city-build'
 import { enu, tileSize, tileToLonLat, toECEF } from './geo'
+import { hiddenByLandmark } from './hidden'
+import { ROAD_CLASSES, packRoads, type RoadLine } from './roads'
 import { HeightStore, maxHeightZoom, sampleTile, type HeightTile } from './heights'
 import { VECTOR_TILEJSON, imageryCandidates } from './sources'
 
-export interface CityRequest { id: number; x: number; y: number; roofZoom: number; maxTrees: number }
+export interface CityRequest { id: number; x: number; y: number; roofZoom: number; treeDensity: number }
 export interface CityResult {
   id: number
   center: [number, number, number]
@@ -14,11 +16,12 @@ export interface CityResult {
   ground: number
   position: Float32Array; normal: Float32Array; color: Float32Array; facade: Float32Array; info: Float32Array
   index: Uint32Array
-  trees: Float32Array // x,y,z,大きさ,乱数,針葉樹か
+  trees: Float32Array // x,y,z,大きさ,乱数,針葉樹か,区画番号(8×8)
   roof: ImageBitmap | null
   mask: ImageBitmap
   /** 当たり判定用: 建物ごとに [上端の標高, 下端の標高, 点の数, x,y, …] */
   solids: Float32Array
+  roads: Float32Array
 }
 
 const Z = 14
@@ -171,6 +174,18 @@ async function build(q: CityRequest): Promise<{ r: CityResult; transfer: Transfe
   const solids: number[] = []
   const occupied = new Uint8Array(512 * 512)
   const layer = vt?.layers.building
+  // 上層の部品は、下を支える建物があるときだけ作る（データの欠けで宙に浮くのを防ぐ）
+  const lower: { x0: number; y0: number; x1: number; y1: number; top: number }[] = []
+  for (let i = 0; layer && i < layer.length; i++) {
+    const f = layer.feature(i)
+    if (f.type !== 3 || f.properties.hide_3d) continue
+    const top = Number(f.properties.render_height) || 5
+    for (const r of f.loadGeometry()) {
+      let [x0, y0, x1, y1] = [Infinity, Infinity, -Infinity, -Infinity]
+      for (const p of r) { x0 = Math.min(x0, p.x); y0 = Math.min(y0, p.y); x1 = Math.max(x1, p.x); y1 = Math.max(y1, p.y) }
+      lower.push({ x0, y0, x1, y1, top })
+    }
+  }
   for (let i = 0; layer && i < layer.length; i++) {
     const f = layer.feature(i)
     if (f.type !== 3 || f.properties.hide_3d) continue
@@ -185,6 +200,10 @@ async function build(q: CityRequest): Promise<{ r: CityResult; transfer: Transfe
       cx /= rings[0].length
       cy /= rings[0].length
       if (cx < 0 || cy < 0 || cx >= EXTENT || cy >= EXTENT) continue // 隣のタイルが受け持つ
+      const [blon, blat] = tileToLonLat(x + cx / EXTENT, y + cy / EXTENT, Z)
+      if (minHeight > 6 && !lower.some((l) => cx >= l.x0 && cx <= l.x1 && cy >= l.y0 && cy <= l.y1 &&
+        l.top < height && l.top >= minHeight - 4)) continue
+      if (hiddenByLandmark(blon, blat, height)) continue
       const b: Building = { rings, height, minHeight, seed: hash(cx + x * 7, cy + y * 3) }
       addBuilding(mesh, b, g, {
         place, up, metersPerUnit: mpu, extent: EXTENT,
@@ -229,12 +248,36 @@ async function build(q: CityRequest): Promise<{ r: CityResult; transfer: Transfe
       found.push([tx, ty, r1])
     }
   }
-  const keep = Math.min(1, q.maxTrees / Math.max(1, found.length))
+  const keep = found.length ? q.treeDensity : 0
   const trees: number[] = []
   for (const [tx, ty, r1] of found) {
     if (hash(tx, ty) > keep) continue
     const s = hash(ty, tx)
-    trees.push(...place(tx, ty, heightAt(tx, ty) - 0.2), 5 + s * s * 9, r1, conifer && s > 0.15 ? 1 : 0)
+    trees.push(...place(tx, ty, heightAt(tx, ty) - 0.2), 5 + s * s * 9, r1, conifer && s > 0.15 ? 1 : 0, (ty >> 9) * 8 + (tx >> 9))
+  }
+
+  // ---- 道路の中心線 ----
+  const roads: RoadLine[] = []
+  const tl = vt?.layers.transportation
+  for (let i = 0; tl && i < tl.length; i++) {
+    const f = tl.feature(i)
+    const kind = ROAD_CLASSES.indexOf(String(f.properties.class))
+    if (f.type !== 2 || kind < 0 || f.properties.brunnel === 'tunnel') continue
+    for (const g of f.loadGeometry()) {
+      const pts = g.map((p) => ({ x: p.x, y: p.y }))
+      const m = pts[pts.length >> 1]
+      // 立体交差の高架は下の道に重なるので描かない。水の上の橋だけは描く
+      if (f.properties.brunnel === 'bridge') {
+        const o = (Math.min(1023, Math.max(0, m.y >> 2)) * MASK + Math.min(1023, Math.max(0, m.x >> 2))) * 4
+        if (mask.data[o] < 100) continue
+      }
+      let near = 0
+      const R = Math.round(40 / mpu / 8)
+      for (let dy = -R; dy <= R; dy += 2) {
+        for (let dx = -R; dx <= R; dx += 2) near += occupied[((m.y >> 3) + dy) * 512 + (m.x >> 3) + dx] || 0
+      }
+      roads.push({ kind, oneway: !!f.properties.oneway, urban: near > 4, pts })
+    }
   }
 
   const r: CityResult = {
@@ -242,13 +285,13 @@ async function build(q: CityRequest): Promise<{ r: CityResult; transfer: Transfe
     position: new Float32Array(mesh.position), normal: new Float32Array(mesh.normal),
     color: new Float32Array(mesh.color), facade: new Float32Array(mesh.facade),
     info: new Float32Array(mesh.info), index: new Uint32Array(mesh.index),
-    trees: new Float32Array(trees), solids: new Float32Array(solids),
+    trees: new Float32Array(trees), solids: new Float32Array(solids), roads: packRoads(roads),
     roof: img.cv.transferToImageBitmap(), mask: mask.cv.transferToImageBitmap(),
   }
   return {
     r,
     transfer: [r.position.buffer, r.normal.buffer, r.color.buffer, r.facade.buffer, r.info.buffer, r.index.buffer,
-      r.trees.buffer, r.solids.buffer, r.roof!, r.mask],
+      r.trees.buffer, r.solids.buffer, r.roads.buffer, r.roof!, r.mask],
   }
 }
 

@@ -4,13 +4,17 @@ import {
 } from 'three'
 import CityWorker from './city.worker?worker'
 import type { CityRequest, CityResult } from './city.worker'
+import { unpackRoads, type RoadLine } from './roads'
 import type { Frame } from './frame'
 import { lonLatToTile } from './geo'
 import { SolidGrid } from './solids'
 import { leafTexture, treeGeometry } from './trees'
-import { buildingMaterial, treeMaterial } from '../render/materials'
+import { buildingMaterial, shared, treeMaterial } from '../render/materials'
 
 const Z = 14
+
+/** 約250m四方ぶんの木。近ければ細かい形、遠ければ簡単な形、もっと遠ければ描かない */
+interface TreeChunk { near: InstancedMesh; far: InstancedMesh; center: Vector3 }
 
 interface Entry {
   key: string; x: number; y: number
@@ -18,6 +22,8 @@ interface Entry {
   group: Group; res?: CityResult
   mask: Texture | null; roof: Texture | null
   solids: SolidGrid | null
+  roads: RoadLine[]
+  chunks: TreeChunk[]
   dist: number; retryAt: number
 }
 
@@ -36,13 +42,16 @@ const bitmapTexture = (b: ImageBitmap, srgb: boolean) => {
 export class City {
   readonly group = new Group()
   radius = 2 // 周囲何タイルまで作るか（1タイル約2km）
-  maxTrees = 7000
+  treeDensity = 1
+  treeFar = 1200
+  version = 0
   private tiles = new Map<string, Entry>()
   private workers: { w: Worker; job: Entry | null }[]
   private jobs = new Map<number, Entry>()
   private nextId = 1
   private lastVersion = -1
-  private treeGeo = [treeGeometry(false), treeGeometry(true)]
+  private treeGeo = [[treeGeometry(false), treeGeometry(false, true)], [treeGeometry(true), treeGeometry(true, true)]]
+  private cam = new Vector3()
   private treeMat = treeMaterial(leafTexture())
 
   constructor(private frame: Frame) {
@@ -80,7 +89,7 @@ export class City {
           const key = `${x}/${y}`
           if (this.tiles.has(key)) continue
           const e: Entry = {
-            key, x, y, state: 'queued', group: new Group(), mask: null, roof: null, solids: null, dist: 0, retryAt: 0,
+            key, x, y, state: 'queued', group: new Group(), mask: null, roof: null, solids: null, roads: [], chunks: [], dist: 0, retryAt: 0,
           }
           e.group.matrixAutoUpdate = false
           this.tiles.set(key, e)
@@ -92,6 +101,7 @@ export class City {
       t.dist = Math.max(Math.abs(t.x + 0.5 - fx), Math.abs(t.y + 0.5 - fy))
       if (t.dist > this.radius + 1.6 || agl > 12000) this.dispose(t)
     }
+    this.showTrees()
     const queue = [...this.tiles.values()]
       .filter((t) => t.state === 'queued' || (t.state === 'failed' && performance.now() > t.retryAt))
       .sort((a, b) => a.dist - b.dist)
@@ -103,7 +113,7 @@ export class City {
       const id = this.nextId++
       this.jobs.set(id, t)
       const req: CityRequest = {
-        id, x: t.x, y: t.y, roofZoom: t.dist < 1.2 ? 17 : 16, maxTrees: t.dist < 1.6 ? this.maxTrees : 0,
+        id, x: t.x, y: t.y, roofZoom: t.dist < 1.2 ? 17 : 16, treeDensity: t.dist < 1.6 ? this.treeDensity : 0,
       }
       s.w.postMessage(req)
     }
@@ -125,6 +135,8 @@ export class City {
     t.mask = bitmapTexture(r.mask, false)
     t.roof = r.roof && bitmapTexture(r.roof, true)
     t.solids = new SolidGrid(r.solids)
+    t.roads = unpackRoads(r.roads)
+    this.version++
     if (r.index.length) {
       const g = new BufferGeometry()
       g.setAttribute('position', new BufferAttribute(r.position, 3))
@@ -140,29 +152,44 @@ export class City {
     }
     for (const kind of [0, 1]) this.addTrees(t, r, kind)
     // GPU へ送ったあとは不要な配列を手放す
-    r.position = r.normal = r.color = r.facade = r.info = r.trees = r.solids = new Float32Array()
+    r.position = r.normal = r.color = r.facade = r.info = r.trees = r.solids = r.roads = new Float32Array()
     this.place(t)
   }
 
   private addTrees(t: Entry, r: CityResult, kind: number) {
-    const list: number[] = []
-    for (let i = 0; i < r.trees.length; i += 6) if (r.trees[i + 5] === kind) list.push(i)
-    if (!list.length) return
-    const im = new InstancedMesh(this.treeGeo[kind], this.treeMat, list.length)
+    const groups = new Map<number, number[]>()
+    for (let i = 0; i < r.trees.length; i += 7) {
+      if (r.trees[i + 5] !== kind) continue
+      const g = groups.get(r.trees[i + 6])
+      if (g) g.push(i)
+      else groups.set(r.trees[i + 6], [i])
+    }
     const up = new Vector3(...r.up)
     const q0 = new Quaternion().setFromUnitVectors(new Vector3(0, 1, 0), up)
     const q1 = new Quaternion()
     const m = new Matrix4()
     const c = new Color()
-    list.forEach((o, i) => {
-      const [x, y, z, s, a] = r.trees.subarray(o, o + 5)
-      q1.setFromAxisAngle(up, a * 50).multiply(q0)
-      im.setMatrixAt(i, m.compose(new Vector3(x, y, z), q1, new Vector3(s * (0.9 + a * 0.5), s, s * (0.9 + a * 0.5))))
-      im.setColorAt(i, c.setRGB(0.75 + 0.5 * ((a * 7) % 1), 0.8 + 0.35 * ((a * 13) % 1), 0.75))
-    })
-    im.castShadow = im.receiveShadow = true
-    im.computeBoundingSphere()
-    t.group.add(im)
+    for (const list of groups.values()) {
+      const near = new InstancedMesh(this.treeGeo[kind][0], this.treeMat, list.length)
+      const center = new Vector3()
+      list.forEach((o, i) => {
+        const [x, y, z, s, a] = r.trees.subarray(o, o + 5)
+        const p = new Vector3(x, y, z)
+        center.addScaledVector(p, 1 / list.length)
+        q1.setFromAxisAngle(up, a * 50).multiply(q0)
+        near.setMatrixAt(i, m.compose(p, q1, new Vector3(s * (0.9 + a * 0.5), s, s * (0.9 + a * 0.5))))
+        near.setColorAt(i, c.setRGB(0.75 + 0.5 * ((a * 7) % 1), 0.8 + 0.35 * ((a * 13) % 1), 0.75))
+      })
+      const far = new InstancedMesh(this.treeGeo[kind][1], this.treeMat, list.length)
+      far.instanceMatrix = near.instanceMatrix // 位置と色は共有し、形だけ変える
+      far.instanceColor = near.instanceColor
+      near.castShadow = near.receiveShadow = far.receiveShadow = true
+      near.computeBoundingSphere()
+      far.boundingSphere = near.boundingSphere
+      near.visible = far.visible = false
+      t.group.add(near, far)
+      t.chunks.push({ near, far, center })
+    }
   }
 
   private dispose(t: Entry) {
@@ -174,6 +201,26 @@ export class City {
     })
     t.mask?.dispose()
     t.roof?.dispose()
+  }
+
+  /** カメラ位置（ワールド座標）を渡しておく */
+  setCamera(p: Vector3) { this.cam.copy(p) }
+
+  private showTrees() {
+    shared.uTreeFar.value = this.treeFar
+    const p = new Vector3()
+    for (const t of this.tiles.values()) {
+      for (const c of t.chunks) {
+        const d = p.copy(c.center).applyMatrix4(t.group.matrix).distanceTo(this.cam)
+        c.near.visible = d < 380
+        c.far.visible = !c.near.visible && d < this.treeFar + 200
+      }
+    }
+  }
+
+  roads(x: number, y: number): RoadLine[] | null {
+    const t = this.tiles.get(`${x}/${y}`)
+    return t?.state === 'ready' ? t.roads : null
   }
 
   mask(x: number, y: number): Texture | null {
