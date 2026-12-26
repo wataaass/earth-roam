@@ -2,6 +2,8 @@
 
 @DECISIONS.md
 
+UE5 版は `ue5/` で進める。作業前に `ue5/PLAN.md` の「現在地」を読み、終わったら書き換える
+
 - 確認: `npm run check`（型・文法・単体テスト・ビルド）
 - 操作の流れ: `npm run build && npm run preview` を動かし、別の端末で `npm run test:e2e`。
   Playwright の場所が違うときは `PLAYWRIGHT=<パス>` を渡す
