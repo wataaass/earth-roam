@@ -3,7 +3,7 @@ import {
   Quaternion, SRGBColorSpace, Texture, Vector3, type IUniform,
 } from 'three'
 import CityWorker from './city.worker?worker'
-import type { CityRequest, CityResult } from './city.worker'
+import type { CityRequest, CityResult, RoofResult } from './city.worker'
 import { unpackRoads, type RoadLine } from './roads'
 import type { Frame } from './frame'
 import { lonLatToTile } from './geo'
@@ -14,13 +14,15 @@ import { buildingMaterial, shared, treeMaterial } from '../render/materials'
 const Z = 14
 
 /** 約250m四方ぶんの木。近ければ細かい形、遠ければ簡単な形、もっと遠ければ描かない */
-interface TreeChunk { near: InstancedMesh; far: InstancedMesh; center: Vector3 }
+interface TreeChunk { near: InstancedMesh | null; far: InstancedMesh | null; center: Vector3; kind: number; data: number[][] }
 
 interface Entry {
   key: string; x: number; y: number
   state: 'queued' | 'loading' | 'ready' | 'failed'
   group: Group; res?: CityResult
-  mask: Texture | null; roof: Texture | null
+  mask: Texture | null; roof: IUniform<Texture | null>
+  /** 屋上の写真を細かいものに替えたか */
+  sharp: boolean
   solids: SolidGrid | null
   roads: RoadLine[]
   chunks: TreeChunk[]
@@ -46,7 +48,7 @@ export class City {
   treeFar = 1200
   version = 0
   private tiles = new Map<string, Entry>()
-  private workers: { w: Worker; job: Entry | null }[]
+  private workers: { w: Worker; jobs: number }[]
   private jobs = new Map<number, Entry>()
   private nextId = 1
   private lastVersion = -1
@@ -57,12 +59,18 @@ export class City {
   constructor(private frame: Frame) {
     const n = Math.max(1, Math.min(3, (navigator.hardwareConcurrency || 4) - 2))
     this.workers = Array.from({ length: n }, () => {
-      const slot: { w: Worker; job: Entry | null } = { w: new CityWorker(), job: null }
-      slot.w.onmessage = (e: MessageEvent<CityResult & { error?: string }>) => {
+      const slot = { w: new CityWorker(), jobs: 0 }
+      slot.w.onmessage = (e: MessageEvent<CityResult & Partial<RoofResult> & { error?: string }>) => {
         const t = this.jobs.get(e.data.id)
         this.jobs.delete(e.data.id)
-        slot.job = null
+        slot.jobs--
         if (!t || !this.tiles.has(t.key)) return
+        if (t.state === 'ready') { // 屋上の描き直し。失敗しても今の写真のままでよい
+          if (!e.data.sharpRoof) return
+          t.roof.value?.dispose()
+          t.roof.value = bitmapTexture(e.data.sharpRoof, true)
+          return
+        }
         if (e.data.error) {
           t.state = 'failed'
           t.retryAt = performance.now() + 10000
@@ -76,7 +84,8 @@ export class City {
     return [...this.tiles.values()].filter((t) => t.state === 'queued' || t.state === 'loading').length
   }
 
-  update(lon: number, lat: number, agl: number) {
+  /** settled: 地形の読み込みが落ち着いていて、通信に余裕がある */
+  update(lon: number, lat: number, agl: number, settled: boolean) {
     const [fx, fy] = lonLatToTile(lon, lat, Z)
     const cx = Math.floor(fx)
     const cy = Math.floor(fy)
@@ -89,7 +98,7 @@ export class City {
           const key = `${x}/${y}`
           if (this.tiles.has(key)) continue
           const e: Entry = {
-            key, x, y, state: 'queued', group: new Group(), mask: null, roof: null, solids: null, roads: [], chunks: [], dist: 0, retryAt: 0,
+            key, x, y, state: 'queued', group: new Group(), mask: null, roof: { value: null }, sharp: false, solids: null, roads: [], chunks: [], dist: 0, retryAt: 0,
           }
           e.group.matrixAutoUpdate = false
           this.tiles.set(key, e)
@@ -105,15 +114,21 @@ export class City {
     const queue = [...this.tiles.values()]
       .filter((t) => t.state === 'queued' || (t.state === 'failed' && performance.now() > t.retryAt))
       .sort((a, b) => a.dist - b.dist)
-    for (const s of this.workers) {
-      if (s.job || !queue.length) continue
-      const t = queue.shift()!
-      t.state = 'loading'
-      s.job = t
+    // 通信待ちの間に次の計算を進められるよう、1つのワーカーに2件まで渡す
+    for (const s of [...this.workers, ...this.workers]) {
+      if (s.jobs > 1) continue
+      // 先に粗い写真で街をひととおり作り、手が空いたら近くの屋上だけ細かくする
+      const t = queue.shift() ?? (settled && agl < 1500
+        ? [...this.tiles.values()].find((e) => e.state === 'ready' && !e.sharp && e.dist < 1.2 && e.roof.value) : undefined)
+      if (!t) continue
+      const roofOnly = t.state === 'ready'
+      if (roofOnly) t.sharp = true
+      else t.state = 'loading'
+      s.jobs++
       const id = this.nextId++
       this.jobs.set(id, t)
       const req: CityRequest = {
-        id, x: t.x, y: t.y, roofZoom: t.dist < 1.2 ? 17 : 16, treeDensity: t.dist < 1.6 ? this.treeDensity : 0,
+        id, x: t.x, y: t.y, roofZoom: roofOnly ? 17 : t.dist < 1.2 ? 16 : 15, treeDensity: this.treeDensity, roofOnly,
       }
       s.w.postMessage(req)
     }
@@ -133,7 +148,7 @@ export class City {
     t.res = r
     t.state = 'ready'
     t.mask = bitmapTexture(r.mask, false)
-    t.roof = r.roof && bitmapTexture(r.roof, true)
+    t.roof.value = r.roof && bitmapTexture(r.roof, true)
     t.solids = new SolidGrid(r.solids)
     t.roads = unpackRoads(r.roads)
     this.version++
@@ -145,51 +160,55 @@ export class City {
       g.setAttribute('aFacade', new BufferAttribute(r.facade, 2))
       g.setAttribute('aInfo', new BufferAttribute(r.info, 4))
       g.setIndex(new BufferAttribute(r.index, 1))
-      const u: IUniform<Texture | null> = { value: t.roof }
-      const m = new Mesh(g, buildingMaterial(u))
+      const m = new Mesh(g, buildingMaterial(t.roof))
       m.castShadow = m.receiveShadow = true
       t.group.add(m)
     }
-    for (const kind of [0, 1]) this.addTrees(t, r, kind)
+    this.groupTrees(t, r)
     // GPU へ送ったあとは不要な配列を手放す
     r.position = r.normal = r.color = r.facade = r.info = r.trees = r.solids = r.roads = new Float32Array()
     this.place(t)
   }
 
-  private addTrees(t: Entry, r: CityResult, kind: number) {
-    const groups = new Map<number, number[]>()
+  /** 木を区画ごとに分けておく。描画用の形は、近づいたときに初めて作る */
+  private groupTrees(t: Entry, r: CityResult) {
+    const chunks = new Map<string, TreeChunk>()
     for (let i = 0; i < r.trees.length; i += 7) {
-      if (r.trees[i + 5] !== kind) continue
-      const g = groups.get(r.trees[i + 6])
-      if (g) g.push(i)
-      else groups.set(r.trees[i + 6], [i])
+      const kind = r.trees[i + 5]
+      const key = `${kind}/${r.trees[i + 6]}`
+      let c = chunks.get(key)
+      if (!c) chunks.set(key, (c = { near: null, far: null, center: new Vector3(), kind, data: [] }))
+      c.data.push([...r.trees.subarray(i, i + 5)])
     }
-    const up = new Vector3(...r.up)
+    t.chunks = [...chunks.values()]
+    for (const c of t.chunks) {
+      for (const [x, y, z] of c.data) c.center.add(new Vector3(x, y, z))
+      c.center.divideScalar(c.data.length)
+    }
+  }
+
+  private buildTrees(t: Entry, chunk: TreeChunk) {
+    const up = new Vector3(...t.res!.up)
     const q0 = new Quaternion().setFromUnitVectors(new Vector3(0, 1, 0), up)
     const q1 = new Quaternion()
     const m = new Matrix4()
     const c = new Color()
-    for (const list of groups.values()) {
-      const near = new InstancedMesh(this.treeGeo[kind][0], this.treeMat, list.length)
-      const center = new Vector3()
-      list.forEach((o, i) => {
-        const [x, y, z, s, a] = r.trees.subarray(o, o + 5)
-        const p = new Vector3(x, y, z)
-        center.addScaledVector(p, 1 / list.length)
-        q1.setFromAxisAngle(up, a * 50).multiply(q0)
-        near.setMatrixAt(i, m.compose(p, q1, new Vector3(s * (0.9 + a * 0.5), s, s * (0.9 + a * 0.5))))
-        near.setColorAt(i, c.setRGB(0.75 + 0.5 * ((a * 7) % 1), 0.8 + 0.35 * ((a * 13) % 1), 0.75))
-      })
-      const far = new InstancedMesh(this.treeGeo[kind][1], this.treeMat, list.length)
-      far.instanceMatrix = near.instanceMatrix // 位置と色は共有し、形だけ変える
-      far.instanceColor = near.instanceColor
-      near.castShadow = near.receiveShadow = far.receiveShadow = true
-      near.computeBoundingSphere()
-      far.boundingSphere = near.boundingSphere
-      near.visible = far.visible = false
-      t.group.add(near, far)
-      t.chunks.push({ near, far, center })
-    }
+    const near = new InstancedMesh(this.treeGeo[chunk.kind][0], this.treeMat, chunk.data.length)
+    chunk.data.forEach(([x, y, z, s, a], i) => {
+      q1.setFromAxisAngle(up, a * 50).multiply(q0)
+      near.setMatrixAt(i, m.compose(new Vector3(x, y, z), q1, new Vector3(s * (0.9 + a * 0.5), s, s * (0.9 + a * 0.5))))
+      near.setColorAt(i, c.setRGB(0.75 + 0.5 * ((a * 7) % 1), 0.8 + 0.35 * ((a * 13) % 1), 0.75))
+    })
+    const far = new InstancedMesh(this.treeGeo[chunk.kind][1], this.treeMat, chunk.data.length)
+    far.instanceMatrix = near.instanceMatrix // 位置と色は共有し、形だけ変える
+    far.instanceColor = near.instanceColor
+    near.castShadow = near.receiveShadow = far.receiveShadow = true
+    near.computeBoundingSphere()
+    far.boundingSphere = near.boundingSphere
+    t.group.add(near, far)
+    chunk.near = near
+    chunk.far = far
+    chunk.data = []
   }
 
   private dispose(t: Entry) {
@@ -200,7 +219,7 @@ export class City {
       else if (o instanceof Mesh) { o.geometry.dispose(); o.material.dispose() }
     })
     t.mask?.dispose()
-    t.roof?.dispose()
+    t.roof.value?.dispose()
   }
 
   /** カメラ位置（ワールド座標）を渡しておく */
@@ -209,9 +228,12 @@ export class City {
   private showTrees() {
     shared.uTreeFar.value = this.treeFar
     const p = new Vector3()
+    let budget = 6 // 1フレームで作る区画の数。まとめて作ると動きが引っかかる
     for (const t of this.tiles.values()) {
       for (const c of t.chunks) {
         const d = p.copy(c.center).applyMatrix4(t.group.matrix).distanceTo(this.cam)
+        if (!c.near && d < this.treeFar + 200 && budget-- > 0) this.buildTrees(t, c)
+        if (!c.near || !c.far) continue
         c.near.visible = d < 380
         c.far.visible = !c.near.visible && d < this.treeFar + 200
       }

@@ -187,7 +187,7 @@ export class Terrain {
     this.shown = show
 
     this.wanted.sort((a, b) => b.p - a.p)
-    while (this.inflight < 24 && this.wanted.length) void this.load(this.wanted.shift()!.t)
+    while (this.inflight < 40 && this.wanted.length) void this.load(this.wanted.shift()!.t)
     if (this.frameNo % 60 === 0) this.evict()
   }
 

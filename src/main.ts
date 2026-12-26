@@ -234,7 +234,8 @@ function tick(now: number) {
   landmarks.update(player.lon, player.lat)
   terrain.roadMap?.update(player.lon, player.lat, player.agl, now)
   sound.update(dt, player.speed, player.h, player.mode === 'walk' && player.grounded)
-  city.update(at.lon, at.lat, at.h - world.ground(at.lon, at.lat))
+  city.update(at.lon, at.lat, at.h - world.ground(at.lon, at.lat), terrain.pending === 0)
+  if (!sky.ready) return // 大気のデータを待つ間も、地形と街は読み進める
   sky.update(localDate(), ground, up, player.agl)
   sky.composer.render(dt)
 
@@ -262,11 +263,14 @@ async function init() {
   }
   applyQuality()
   placeCamera()
+  // 先に1回動かして地形と街を取りに行かせる。大気の展開は重く、その間は何も始められないため
+  sky.renderer.setAnimationLoop(tick)
+  tick(performance.now())
+  const atmosphere = sky.load()
   const g = await terrain.prefetchHeight(player.lon, player.lat)
   if (s) player.h = Math.max(player.h, g + EYE)
   player.agl = player.h - g
-  await sky.load()
-  sky.renderer.setAnimationLoop(tick)
+  await atmosphere
   if (params.has('auto')) {
     document.getElementById('intro')!.classList.add('gone')
     started = true

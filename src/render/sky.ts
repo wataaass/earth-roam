@@ -41,7 +41,7 @@ export class Sky {
   private envPos = new Vector3()
   private envAt = -1e9
   private eci = new Matrix4()
-  private ready = false
+  ready = false
 
   constructor(canvas: HTMLCanvasElement, private scene: Scene, private camera: PerspectiveCamera, private frame: Frame) {
     this.renderer = new WebGLRenderer({
@@ -79,8 +79,9 @@ export class Sky {
   }
 
   async load() {
+    // 高次散乱の表は光の筋を描くときだけ要るので、読まずに済ませる（3.5MB 減る）
     const [t, starData] = await Promise.all([
-      new PrecomputedTexturesLoader({ format: 'exr' }).setType(this.renderer).loadAsync('atmosphere'),
+      new PrecomputedTexturesLoader({ format: 'exr', higherOrderScattering: false }).setType(this.renderer).loadAsync('atmosphere'),
       fetch('atmosphere/stars.bin').then((r) => r.arrayBuffer()),
     ])
     const starMat = new StarsMaterial({ intensity: 6, pointSize: 1.5 })

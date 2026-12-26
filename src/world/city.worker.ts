@@ -8,7 +8,12 @@ import { ROAD_CLASSES, packRoads, type RoadLine } from './roads'
 import { HeightStore, maxHeightZoom, sampleTile, type HeightTile } from './heights'
 import { VECTOR_TILEJSON, imageryCandidates } from './sources'
 
-export interface CityRequest { id: number; x: number; y: number; roofZoom: number; treeDensity: number }
+export interface CityRequest {
+  id: number; x: number; y: number; roofZoom: number; treeDensity: number
+  /** 屋上の写真だけを作り直す */
+  roofOnly?: boolean
+}
+export interface RoofResult { id: number; sharpRoof: ImageBitmap }
 export interface CityResult {
   id: number
   center: [number, number, number]
@@ -297,6 +302,11 @@ async function build(q: CityRequest): Promise<{ r: CityResult; transfer: Transfe
 
 self.onmessage = async (e: MessageEvent<CityRequest>) => {
   try {
+    if (e.data.roofOnly) {
+      const sharpRoof = (await loadImagery(e.data.x, e.data.y, e.data.roofZoom)).cv.transferToImageBitmap()
+      ;(self as unknown as Worker).postMessage({ id: e.data.id, sharpRoof } satisfies RoofResult, [sharpRoof])
+      return
+    }
     const { r, transfer } = await build(e.data)
     ;(self as unknown as Worker).postMessage(r, transfer)
   } catch (err) {
